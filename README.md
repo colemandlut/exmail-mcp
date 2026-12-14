@@ -1,0 +1,44 @@
+# exmail-mcp
+
+腾讯企业邮箱（exmail）的本地 MCP 连接器，给 Codex 等支持 MCP 的助手用。单文件，用 [uv](https://docs.astral.sh/uv/) 运行。
+
+- 读信、搜信、存附件：全部只读，不会把邮件标成已读，不删除、不移动。
+- 写信：只能在草稿箱**新建草稿**，不能发送。发送由本人在邮箱里完成。
+- 密码：只存在系统的密码管理里（macOS 钥匙串 / Windows 凭据管理器），不写进任何文件。
+
+## 安装（让 Codex 来做）
+
+把下面这段话发给 Codex，把邮箱地址换成自己的：
+
+```text
+请帮我安装 exmail 邮箱连接器，我的邮箱地址是：name@example.com
+
+按顺序执行，这些命令需要联网并写入我的主目录，请申请权限后运行：
+1. 检查有没有 uv（运行 uv --version）。没有就安装：
+   macOS：curl -LsSf https://astral.sh/uv/install.sh | sh
+   Windows：powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+   装完后如果找不到 uv 命令，用它的完整路径（macOS 一般是 ~/.local/bin/uv）。
+2. 把 https://raw.githubusercontent.com/colemandlut/exmail-mcp/main/server.py
+   下载到我主目录下的 exmail-mcp 文件夹里（没有就新建），文件名 server.py。
+3. 运行：uv run --script <上一步的 server.py 完整路径> setup --user <我的邮箱地址>
+   这一步会在我的屏幕上弹出一个输入密码的窗口，由我自己输入。
+   不要向我索要密码，也不要用别的方式设置密码。命令最长可能运行五分钟，请等它结束。
+4. 把命令的输出原样告诉我。成功的话，提醒我完全退出 Codex 再重新打开。
+不要做以上步骤之外的事。
+```
+
+安装前要先在企业邮箱网页里生成「客户端专用密码」，并确认 IMAP/SMTP 服务已开启。
+
+## 手动安装
+
+```bash
+uv run --script server.py setup --user name@example.com
+```
+
+`setup` 会：弹窗让本人输入客户端专用密码 → 测试登录 → 把连接器写进 `~/.codex/config.toml`（先备份，只替换 exmail 自己的段落）→ 缓存最近三个月的邮件。可以重复运行；`--reset-password` 重新输入密码。
+
+## 工具
+
+`list_folders` `search_emails` `read_email` `save_attachment` `sync_cache` `cache_status` `create_draft`
+
+腾讯企业邮的 IMAP 服务器不支持按发件人、主题搜索，所以连接器把邮件头（和可选的正文）缓存到本机的 SQLite（`~/.cache/exmail-mcp/`）再搜。
