@@ -1,6 +1,12 @@
 # exmail-mcp
 
-腾讯企业邮箱（exmail）的本地 MCP 连接器，给 Codex 等支持 MCP 的助手用。单文件，用 [uv](https://docs.astral.sh/uv/) 运行。
+腾讯企业邮箱（exmail）的本地 MCP 连接器，**DeepSeek Harness 和 Codex 都能用**，其他支持 MCP 的助手也可以手动接入。单文件，用 [uv](https://docs.astral.sh/uv/) 运行。
+
+| 你用的是 | 看哪一节 |
+| --- | --- |
+| DeepSeek Harness | [安装（让 DeepSeek Harness 来做）](#安装让-deepseek-harness-来做) |
+| Codex | [安装（让 Codex 来做）](#安装让-codex-来做) |
+| 两个都用，或其他助手 | [手动安装](#手动安装) |
 
 - 读信、搜信、存附件：全部只读，不会把邮件标成已读，不删除、不移动。
 - 写信：只在**草稿箱**里操作，不能发送。可以新建草稿（带附件、作为回信并引用原文、自动加署名）、修改草稿（存入新的并删掉旧的）、列出和删除草稿。发送由本人在邮箱里完成。
@@ -59,13 +65,26 @@ Harness 中途会停下来等待审批（下载文件、运行安装命令），
 
 安装前要先在企业邮箱网页里生成「客户端专用密码」，并确认 IMAP/SMTP 服务已开启。
 
+Codex 里只读的工具（列文件夹、搜信、读信、缓存、列出草稿）自动放行，存草稿、删草稿、存附件每次都会弹窗让你确认。
+
 ## 手动安装
 
 ```bash
 uv run --script server.py setup --user name@example.com
 ```
 
-`setup` 会：弹窗让本人输入客户端专用密码 → 测试登录 → 把连接器写进 `~/.codex/config.toml`（先备份，只替换 exmail 自己的段落）→ 缓存最近三个月的邮件。可以重复运行；`--reset-password` 重新输入密码。
+`setup` 会：弹窗让本人输入客户端专用密码 → 测试登录 → 写入助手的配置（先备份，只替换 exmail 自己的段落）→ 缓存最近三个月的邮件。可以重复运行；`--reset-password` 重新输入密码。
+
+写哪个助手的配置由 `--app` 决定：
+
+| 参数 | 写入 |
+| --- | --- |
+| `--app auto`（默认） | 电脑上装了哪个就写哪个，两个都装了就都写 |
+| `--app dsh` | DeepSeek Harness：`~/.dsh/profiles/*/cordis.patch.yml` |
+| `--app codex` | Codex：`~/.codex/config.toml` |
+| `--app both` | 两个都写 |
+
+其他支持 MCP 的助手：把启动命令配成 `uv run --quiet --script <server.py 完整路径>`，环境变量 `EXMAIL_USER` 设为邮箱地址；密码先用上面的 `setup` 存好。
 
 ## 工具
 

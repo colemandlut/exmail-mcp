@@ -5,10 +5,10 @@
 # ///
 """腾讯企业邮 IMAP MCP 连接器（读取只读 + 草稿箱读写，带本地邮件头缓存）。
 
-一键安装（给 Codex 用）：
-  server.py setup --user 你的邮箱地址
+一键安装（DeepSeek Harness 和 Codex 都能用）：
+  server.py setup --user 你的邮箱地址 [--app auto|dsh|codex|both]
 会弹出窗口让本人输入「客户端专用密码」（存进系统的密码管理：macOS 钥匙串 / Windows 凭据管理器），
-测试登录，把连接器写进 Codex 的 config.toml，并建立最近三个月的本地缓存。可以重复运行。
+测试登录，把连接器写进 DeepSeek Harness 和（或）Codex 的配置，并建立最近三个月的本地缓存。可以重复运行。
 
 凭据读取顺序：
   1. 环境变量 EXMAIL_USER / EXMAIL_PASSWORD
