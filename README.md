@@ -6,6 +6,33 @@
 - 写信：只能在草稿箱**新建草稿**，不能发送。发送由本人在邮箱里完成。
 - 密码：只存在系统的密码管理里（macOS 钥匙串 / Windows 凭据管理器），不写进任何文件。
 
+## 安装（让 DeepSeek Harness 来做）
+
+先在企业邮箱网页的「设置 → 账户 → 账户安全」里生成一个「客户端专用密码」并复制。然后在 DeepSeek Harness 里新建会话，把下面这段话发给它（邮箱地址换成自己的）：
+
+```
+请帮我安装 exmail 邮箱连接器，我的邮箱地址是：name@example.com
+
+按顺序执行，这些命令需要联网并写入我的主目录，需要权限就向我申请：
+1. 检查有没有 uv（运行 uv --version）。没有就安装：
+   macOS：curl -LsSf https://astral.sh/uv/install.sh | sh
+   Windows：powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+   装完后如果找不到 uv 命令，用它的完整路径（macOS 一般是 ~/.local/bin/uv）。
+2. 把 https://raw.githubusercontent.com/colemandlut/exmail-mcp/main/server.py
+   下载到我主目录下的 exmail-mcp 文件夹里（没有就新建），文件名 server.py。
+3. 运行：uv run --script <上一步的 server.py 完整路径> setup --app dsh --user <我的邮箱地址>
+   这一步会在我的屏幕上弹出一个输入密码的窗口，由我自己输入。
+   不要向我索要密码，也不要用别的方式设置密码。命令最长可能运行五分钟，请等它结束。
+4. 把命令的输出原样告诉我。成功的话，提醒我完全退出 DeepSeek Harness 再重新打开。
+不要做以上步骤之外的事。
+```
+
+Harness 中途会停下来等待审批（下载文件、运行安装命令），点「允许一次」。密码窗口弹出后粘贴密码。看到「安装完成」后完全退出 Harness 再打开，对它说「用 exmail 列出我的邮箱文件夹」，能说出数量就是连上了。
+
+安装命令会把连接器写进 `~/.dsh/profiles/*/cordis.patch.yml`（改前自动备份）。已在 macOS 的 DeepSeek Harness 桌面版 0.3.0-rc.2 上实测；Windows 未实测。
+
+注意：DeepSeek Harness 调用连接器的工具时不会逐次弹窗确认，新建草稿也是直接写入草稿箱。连接器本身不能发送、删除邮件。
+
 ## 安装（让 Codex 来做）
 
 把下面这段话发给 Codex，把邮箱地址换成自己的：
