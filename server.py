@@ -3,7 +3,7 @@
 # requires-python = ">=3.10"
 # dependencies = ["mcp>=1.2,<2", "keyring>=24; sys_platform != 'darwin'"]
 # ///
-"""腾讯企业邮 IMAP MCP 连接器（读取只读 + 新建草稿，带本地邮件头缓存）。
+"""腾讯企业邮 IMAP MCP 连接器（读取只读 + 草稿箱读写，带本地邮件头缓存）。
 
 一键安装（给 Codex 用）：
   server.py setup --user 你的邮箱地址
@@ -18,8 +18,9 @@
 
 读取类操作都是只读的：以 readonly 方式 SELECT 文件夹，用 BODY.PEEK 读取，
 不会把邮件标记为已读，也不会删除或移动任何邮件。
-唯一的写操作是 create_draft：往草稿箱追加一封新草稿（单独的连接，只放行对草稿箱的 APPEND），
-不能发送，也不能修改或删除已有邮件和草稿。草稿箱按 \\Drafts 标记或名称 Drafts 识别，可用 EXMAIL_DRAFTS_FOLDER 指定。
+写操作只有草稿箱：create_draft 新建草稿（可带附件、可作为回信并引用原文、自动加署名、
+可替换旧草稿），delete_draft 删除草稿。写操作用单独的连接，只能 SELECT / APPEND 草稿箱，
+不能发送，也碰不到草稿箱以外的邮件。草稿箱按 \\Drafts 标记或名称 Drafts 识别，可用 EXMAIL_DRAFTS_FOLDER 指定。
 
 为什么要缓存：腾讯企业邮的 IMAP 服务器只认 SINCE/BEFORE 等日期条件，
 FROM/TO/SUBJECT/TEXT 会被忽略（直接返回全部邮件），所以只能把邮件头拉到本地再筛。
@@ -40,6 +41,7 @@ import email
 import email.policy
 import email.utils
 import imaplib
+import mimetypes
 import os
 import json
 import re
@@ -154,17 +156,31 @@ class _ReadOnlyIMAP(imaplib.IMAP4_SSL):
 
 
 class _DraftIMAP(imaplib.IMAP4_SSL):
-    """只给 create_draft 用：除登录和列文件夹外，只放行对草稿箱的 APPEND。"""
+    """草稿箱专用连接：只能对草稿箱 APPEND / SELECT，以及在选中草稿箱后标记删除、清除草稿。
 
-    _ALLOWED = {"CAPABILITY", "LOGIN", "LOGOUT", "NOOP", "LIST", "APPEND"}
-    drafts: str | None = None  # 草稿箱的 IMAP 原始路径（带引号），确定之后才允许 APPEND
+    drafts 确定之前不允许任何写操作；SELECT 也只允许草稿箱，因此 STORE / EXPUNGE
+    只可能作用于草稿箱里的邮件，碰不到收件箱、已发送等其他文件夹。
+    """
+
+    _ALLOWED = {"CAPABILITY", "LOGIN", "LOGOUT", "NOOP", "LIST", "APPEND", "SELECT", "UID", "EXPUNGE", "CLOSE"}
+    _ALLOWED_UID = {"FETCH", "SEARCH", "STORE", "EXPUNGE"}
+    drafts: str | None = None  # 草稿箱的 IMAP 原始路径（带引号），确定之后才允许 APPEND / SELECT
+    selected: bool = False
 
     def _command(self, name, *args):
         name = name.upper()
         if name not in self._ALLOWED:
             raise RuntimeError(f"草稿模式：拒绝 IMAP 命令 {name}")
-        if name == "APPEND" and (self.drafts is None or not args or args[0] != self.drafts):
-            raise RuntimeError("草稿模式：只允许写入草稿箱")
+        if name in ("APPEND", "SELECT"):
+            if self.drafts is None or not args or args[0] != self.drafts:
+                raise RuntimeError("草稿模式：只允许操作草稿箱")
+            if name == "SELECT":
+                self.selected = True
+        if name in ("UID", "EXPUNGE", "CLOSE"):
+            if not self.selected:
+                raise RuntimeError("草稿模式：必须先选中草稿箱")
+            if name == "UID" and (str(args[0]).upper() if args else "") not in self._ALLOWED_UID:
+                raise RuntimeError(f"草稿模式：拒绝 IMAP 命令 UID {args[0] if args else ''}")
         return super()._command(name, *args)
 
 
@@ -636,13 +652,72 @@ def _drafts_folder(conn) -> str:
     return found[0]
 
 
-def _build_draft(to: list[str], subject: str, body: str, cc: list[str], bcc: list[str]) -> EmailMessage:
+SIGNATURE_FILE = os.environ.get("EXMAIL_SIGNATURE_FILE", "")
+SIGNATURE_DEFAULT = Path("~/.config/exmail-mcp/signature.txt").expanduser()
+SIGNATURE_PY = Path(os.environ.get("EXMAIL_SIGNATURE_PY", "~/Developer/exmail-mcp/send_mail.py")).expanduser()
+FROM_NAME = os.environ.get("EXMAIL_FROM_NAME", "")
+MAX_ATTACH_BYTES = 40 * 1024 * 1024
+JST = timezone(timedelta(hours=9))
+
+
+def _signature() -> str:
+    """署名：依次找 EXMAIL_SIGNATURE_FILE、~/.config/exmail-mcp/signature.txt（都是纯文本）、
+    EXMAIL_SIGNATURE_PY 里的 SIG 常量；都没有就不加署名。"""
+    for f in (Path(SIGNATURE_FILE).expanduser() if SIGNATURE_FILE else None, SIGNATURE_DEFAULT):
+        if f and f.is_file():
+            return f.read_text(encoding="utf-8")
+    if SIGNATURE_FILE:
+        raise RuntimeError(f"EXMAIL_SIGNATURE_FILE 指定的署名文件不存在：{SIGNATURE_FILE}")
+    if SIGNATURE_PY.is_file():
+        src = SIGNATURE_PY.read_text(encoding="utf-8")
+        if 'SIG = """' in src:
+            return src.split('SIG = """', 1)[1].split('"""', 1)[0]
+    return ""
+
+
+def _original(uid: str, folder: str) -> dict:
+    """读取被回复的原邮件（只读连接，不标记已读）。"""
+    conn = _connect()
+    try:
+        _select(conn, folder)
+        raw = _fetch_raw(conn, uid, "BODY.PEEK[]")
+    finally:
+        conn.logout()
+    if raw is None:
+        raise RuntimeError(f"找不到被回复的邮件 {folder} uid={uid}")
+    msg = email.message_from_bytes(raw, policy=email.policy.compat32)
+    body, _ = _body_and_attachments(msg)
+    try:
+        sent = parsedate_to_datetime(msg.get("Date", "")).astimezone(JST).strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        sent = msg.get("Date", "")
+    return {"from": _h(msg.get("From")), "to": _h(msg.get("To")), "cc": _h(msg.get("Cc")),
+            "subject": _h(msg.get("Subject")), "sent": sent, "body": body,
+            "message_id": (msg.get("Message-ID") or "").strip(),
+            "references": " ".join((msg.get("References") or "").split())}
+
+
+def _quote(orig: dict, cut: str, max_chars: int) -> str:
+    body = orig["body"].replace("\r\n", "\n")
+    if cut and cut in body:
+        body = body.split(cut, 1)[0]
+    body = body.strip()
+    if max_chars and len(body) > max_chars:
+        body = body[:max_chars].rstrip() + "\n…（以下省略）"
+    head = (f"------------------ 原始邮件 ------------------\nFrom: {orig['from']}\n"
+            f"Sent: {orig['sent']}\nSubject: {orig['subject']}\n\n")
+    return head + "\n".join("> " + line for line in body.splitlines())
+
+
+def _build_draft(to: list[str], subject: str, body: str, cc: list[str], bcc: list[str],
+                 attachments: list[str] | None = None, in_reply_to: str = "",
+                 references: str = "") -> EmailMessage:
     if not to:
         raise ValueError("至少要有一个收件人")
     if any(c in v for v in [subject, *to, *cc, *bcc] for c in "\r\n"):
         raise ValueError("收件人和主题里不能有换行")
     msg = EmailMessage(policy=email.policy.SMTP)
-    msg["From"] = USER
+    msg["From"] = email.utils.formataddr((FROM_NAME, USER)) if FROM_NAME else USER
     for name, addrs in (("To", to), ("Cc", cc), ("Bcc", bcc)):
         if addrs:
             msg[name] = ", ".join(addrs)
@@ -652,8 +727,66 @@ def _build_draft(to: list[str], subject: str, body: str, cc: list[str], bcc: lis
     msg["Subject"] = subject
     msg["Date"] = email.utils.localtime()
     msg["Message-ID"] = email.utils.make_msgid(domain=USER.rpartition("@")[2] or None)
+    if in_reply_to:
+        msg["In-Reply-To"] = in_reply_to
+        msg["References"] = " ".join(x for x in (references, in_reply_to) if x)
     msg.set_content(body, charset="utf-8", cte="base64")
+    total = 0
+    for p in attachments or []:
+        path = Path(p).expanduser()
+        if not path.is_file():
+            raise ValueError(f"附件不存在：{p}")
+        data = path.read_bytes()
+        total += len(data)
+        if total > MAX_ATTACH_BYTES:
+            raise ValueError(f"附件合计超过 {MAX_ATTACH_BYTES // 1024 // 1024}MB")
+        ctype = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        maintype, subtype = ctype.split("/", 1)
+        msg.add_attachment(data, maintype=maintype, subtype=subtype, filename=path.name)
     return msg
+
+
+def _drafts_conn() -> imaplib.IMAP4_SSL:
+    conn = _connect(_DraftIMAP)
+    path = _drafts_folder(conn)
+    conn.drafts = '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    conn.drafts_name = _utf7_decode(path)
+    return conn
+
+
+def _draft_summary(conn, uids: list[str]) -> list[dict]:
+    """草稿的 UID / 日期 / 收件人 / 主题（BODY.PEEK，不改标记）。"""
+    if not uids:
+        return []
+    typ, data = conn.uid("FETCH", ",".join(uids),
+                         "(UID BODY.PEEK[HEADER.FIELDS (DATE TO CC SUBJECT)])")
+    out = []
+    for item in data or []:
+        if not isinstance(item, tuple):
+            continue
+        meta = item[0].decode(errors="replace")
+        m = re.search(r"UID (\d+)", meta)
+        h = email.message_from_bytes(item[1])
+        out.append({"uid": m.group(1) if m else "", "date": h.get("Date", ""),
+                    "to": _h(h.get("To")), "cc": _h(h.get("Cc")), "subject": _h(h.get("Subject"))})
+    return out
+
+
+def _delete_drafts(conn, uids: list[str]) -> list[str]:
+    """把草稿箱里的指定 UID 标记删除并清除；调用前必须已 SELECT 草稿箱。返回实际删除的 UID。"""
+    uids = [u for u in uids if re.fullmatch(r"\d+", u)]
+    todo = [u for u in uids if u in {d["uid"] for d in _draft_summary(conn, uids)}]
+    if not todo:
+        return []
+    uidplus = "UIDPLUS" in {c.upper() for c in conn.capabilities}
+    for u in todo:  # 腾讯企业邮的 UID EXPUNGE 一次只清除列表里的第一封，所以逐封来
+        conn.uid("STORE", u, "+FLAGS", r"(\Deleted)")
+        if uidplus:
+            conn.uid("EXPUNGE", u)
+    if not uidplus:
+        conn.expunge()
+    left = {d["uid"] for d in _draft_summary(conn, todo)}  # 以服务器上的实际结果为准
+    return [u for u in todo if u not in left]
 
 
 # ---------- MCP 工具 ----------
@@ -856,25 +989,83 @@ def save_attachment(uid: str, filename: str, folder: str = "INBOX") -> str:
 
 
 @mcp.tool()
-def create_draft(to: list[str], subject: str, body: str,
-                 cc: list[str] | None = None, bcc: list[str] | None = None) -> dict:
-    """在草稿箱新建一封纯文本草稿。只保存，不发送；由用户自己在邮箱里检查后发送。
+def create_draft(to: list[str], subject: str = "", body: str = "",
+                 cc: list[str] | None = None, bcc: list[str] | None = None,
+                 attachments: list[str] | None = None,
+                 reply_to_uid: str = "", reply_folder: str = "INBOX",
+                 quote_original: bool = True, quote_cut: str = "", quote_max_chars: int = 8000,
+                 signature: bool = True, replace_uid: str = "") -> dict:
+    """在草稿箱新建一封纯文本草稿（可带附件、可作为回信）。只保存，不发送；由用户自己检查后发送。
 
     to / cc / bcc: 邮箱地址列表，可写成 "名字 <a@example.com>"。
-    每次调用都会新增一封，不会覆盖已有草稿；报超时错误时先去草稿箱确认，不要直接重试。
+    body: 正文，写到结尾问候为止；signature=true 时自动在后面加署名
+          （署名放在 ~/.config/exmail-mcp/signature.txt，或用 EXMAIL_SIGNATURE_FILE 指定；没有署名文件就不加）。
+    attachments: 本地文件的绝对路径列表（图片、PDF、Excel 等都行），合计不超过 40MB。
+    reply_to_uid / reply_folder: 回复某封邮件时填。会设置 In-Reply-To / References 接上原线程；
+          subject 留空则用「Re: 原主题」；quote_original=true 时在署名后附上
+          「------------------ 原始邮件 ------------------」和以 "> " 引用的原文。
+    quote_cut: 原文里从这段文字开始的部分不引用（用来去掉更早的层层引用），
+          例如 "田中 健一<tanaka@example.co.jp> に"；quote_max_chars 限制引用长度（0 为不限）。
+    replace_uid: 要替换的旧草稿 UID。先确认它还在草稿箱（不在则报错、不新建，可能已被发出），
+          新草稿存好后再删掉旧的。
+    每次调用都会新增一封；报超时错误时先用 list_drafts 确认，不要直接重试。
     """
-    msg = _build_draft(to, subject, body, cc or [], bcc or [])
-    conn = _connect(_DraftIMAP)
+    orig = _original(reply_to_uid, reply_folder) if reply_to_uid else None
+    if not subject:
+        if not orig:
+            raise ValueError("请填写主题")
+        s = orig["subject"]
+        subject = s if re.match(r"(?i)^(re|回复|返信)[:：]", s.strip()) else f"Re: {s}"
+    text = body.rstrip("\n") + "\n"
+    if signature:
+        text += _signature()
+    if orig and quote_original:
+        text += "\n\n" + _quote(orig, quote_cut, quote_max_chars)
+    msg = _build_draft(to, subject, text, cc or [], bcc or [], attachments,
+                       orig["message_id"] if orig else "", orig["references"] if orig else "")
+    conn = _drafts_conn()
     try:
-        path = _drafts_folder(conn)
-        conn.drafts = '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        if replace_uid:
+            conn.select(conn.drafts)
+            if not _draft_summary(conn, [replace_uid]):
+                raise RuntimeError(f"草稿箱里找不到 UID {replace_uid}（可能已经发出或删除），未新建草稿")
         typ, data = conn.append(conn.drafts, r"(\Draft \Seen)", None, msg.as_bytes())
         if typ != "OK":
             raise RuntimeError(f"保存草稿失败：{data}")
         m = re.search(rb"APPENDUID \d+ (\d+)", b" ".join(d for d in data if isinstance(d, bytes)))
-        return {"status": "已存入草稿箱，未发送", "folder": _utf7_decode(path),
+        deleted = _delete_drafts(conn, [replace_uid]) if replace_uid else []
+        return {"status": "已存入草稿箱，未发送", "folder": conn.drafts_name,
                 "uid": m.group(1).decode() if m else None, "message_id": msg["Message-ID"],
-                "to": msg["To"], "cc": msg["Cc"] or "", "subject": subject}
+                "to": msg["To"], "cc": msg["Cc"] or "", "subject": subject,
+                "in_reply_to": msg["In-Reply-To"] or "",
+                "attachments": [Path(p).name for p in attachments or []],
+                "replaced_uid": deleted[0] if deleted else None}
+    finally:
+        conn.logout()
+
+
+@mcp.tool()
+def list_drafts(limit: int = 30) -> list[dict]:
+    """列出草稿箱里的草稿（UID、日期、收件人、主题），新的在前。不会改动任何草稿。"""
+    conn = _drafts_conn()
+    try:
+        conn.select(conn.drafts)
+        typ, data = conn.uid("SEARCH", "ALL")
+        uids = (data[0] or b"").decode().split() if data else []
+        return list(reversed(_draft_summary(conn, uids[-limit:])))
+    finally:
+        conn.logout()
+
+
+@mcp.tool()
+def delete_draft(uids: list[str]) -> dict:
+    """删除草稿箱里指定 UID 的草稿（只作用于草稿箱，不能删其他文件夹的邮件）。
+    用于替换草稿后清掉旧稿，或用户明确要求删除草稿时。"""
+    conn = _drafts_conn()
+    try:
+        conn.select(conn.drafts)
+        gone = _delete_drafts(conn, [str(u) for u in uids])
+        return {"deleted": gone, "not_found": [u for u in map(str, uids) if u not in gone]}
     finally:
         conn.logout()
 
@@ -905,7 +1096,7 @@ def _cli(argv: list[str]) -> None:
 
 # ---------- 命令行：一键安装 ----------
 
-READ_ONLY_TOOLS = ["list_folders", "search_emails", "read_email", "cache_status", "sync_cache"]
+READ_ONLY_TOOLS = ["list_folders", "search_emails", "read_email", "cache_status", "sync_cache", "list_drafts"]
 
 
 def _write_codex_config(user: str) -> Path:

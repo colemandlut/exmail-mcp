@@ -3,7 +3,8 @@
 腾讯企业邮箱（exmail）的本地 MCP 连接器，给 Codex 等支持 MCP 的助手用。单文件，用 [uv](https://docs.astral.sh/uv/) 运行。
 
 - 读信、搜信、存附件：全部只读，不会把邮件标成已读，不删除、不移动。
-- 写信：只能在草稿箱**新建草稿**，不能发送。发送由本人在邮箱里完成。
+- 写信：只在**草稿箱**里操作，不能发送。可以新建草稿（带附件、作为回信并引用原文、自动加署名）、修改草稿（存入新的并删掉旧的）、列出和删除草稿。发送由本人在邮箱里完成。
+- 草稿箱以外的文件夹只读：收件箱、已发送等处的邮件删不到、改不了。
 - 密码：只存在系统的密码管理里（macOS 钥匙串 / Windows 凭据管理器），不写进任何文件。
 
 ## 安装（让 DeepSeek Harness 来做）
@@ -31,7 +32,9 @@ Harness 中途会停下来等待审批（下载文件、运行安装命令），
 
 安装命令会把连接器写进 `~/.dsh/profiles/*/cordis.patch.yml`（改前自动备份）。已在 macOS 的 DeepSeek Harness 桌面版 0.3.0-rc.2 上实测；Windows 未实测。
 
-注意：DeepSeek Harness 调用连接器的工具时不会逐次弹窗确认，新建草稿也是直接写入草稿箱。连接器本身不能发送、删除邮件。
+注意：DeepSeek Harness 调用连接器的工具时不会逐次弹窗确认，新建、修改、删除草稿都是直接执行。连接器不能发送邮件，也删不到草稿箱以外的邮件；但草稿箱里的草稿（包括你自己手写的）它可以删。
+
+署名：把署名写进 `~/.config/exmail-mcp/signature.txt`（纯文本），存草稿时会自动加在正文后面；没有这个文件就不加。
 
 ## 安装（让 Codex 来做）
 
@@ -66,6 +69,6 @@ uv run --script server.py setup --user name@example.com
 
 ## 工具
 
-`list_folders` `search_emails` `read_email` `save_attachment` `sync_cache` `cache_status` `create_draft`
+`list_folders` `search_emails` `read_email` `save_attachment` `sync_cache` `cache_status` `create_draft` `list_drafts` `delete_draft`
 
 腾讯企业邮的 IMAP 服务器不支持按发件人、主题搜索，所以连接器把邮件头（和可选的正文）缓存到本机的 SQLite（`~/.cache/exmail-mcp/`）再搜。
