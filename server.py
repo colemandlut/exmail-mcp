@@ -942,6 +942,52 @@ def _write_codex_config(user: str) -> Path:
     return cfg
 
 
+def _dsh_home() -> Path:
+    return Path(os.environ.get("DSH_HOME") or "~/.dsh").expanduser()
+
+
+def _write_dsh_config(user: str) -> list[Path]:
+    """把连接器写进 DeepSeek Harness 各 profile 的 cordis.patch.yml（已有的 exmail 条目会被替换，其余不动，先备份）。"""
+    uv = os.environ.get("UV") or shutil.which("uv") or "uv"
+    q = lambda v: json.dumps(str(v), ensure_ascii=False)  # JSON 字符串也是合法的 YAML
+    block = [
+        "- insert:",
+        "    - id: exmail-mcp",
+        '      name: "@deepseek-ai/dsh-mcp-client"',
+        "      config:",
+        "        serverName: exmail",
+        "        transport: stdio",
+        f"        command: {q(uv)}",
+        "        args:",
+        '          - "run"',
+        '          - "--quiet"',
+        '          - "--script"',
+        f"          - {q(Path(__file__).resolve())}",
+        "        env:",
+        f"          EXMAIL_USER: {q(user)}",
+    ]
+    done = []
+    for cfg in sorted(_dsh_home().glob("profiles/*/cordis.patch.yml")):
+        old = cfg.read_text(encoding="utf-8")
+        shutil.copy2(cfg, cfg.with_name(f"cordis.patch.yml.bak-exmail-{time.strftime('%Y%m%d-%H%M%S')}"))
+        lines = old.splitlines()
+        kept, i = [], 0
+        while i < len(lines):
+            # 上次写入的条目：顶层 "- insert:" 且下一行就是 exmail-mcp，整块去掉
+            if lines[i].rstrip() == "- insert:" and i + 1 < len(lines) and lines[i + 1].strip() == "- id: exmail-mcp":
+                i += 1
+                while i < len(lines) and (lines[i].startswith(" ") or not lines[i].strip()):
+                    i += 1
+                continue
+            if lines[i].strip() != "[]":  # 空配置写成 []，后面要接条目，得去掉
+                kept.append(lines[i])
+            i += 1
+        text = "\n".join(kept).rstrip("\n")
+        cfg.write_text((text + "\n" if text else "") + "\n".join(block) + "\n", encoding="utf-8")
+        done.append(cfg)
+    return done
+
+
 def _try_login(user: str, pw: str) -> str | None:
     """能登录返回 None，否则返回失败原因。"""
     try:
@@ -963,10 +1009,12 @@ def _try_login(user: str, pw: str) -> str | None:
 def _setup(argv: list[str]) -> int:
     import argparse
     global USER, CACHE_DB
-    ap = argparse.ArgumentParser(prog="server.py setup", description="一键安装：存密码、测试登录、写 Codex 配置、建缓存")
+    ap = argparse.ArgumentParser(prog="server.py setup", description="一键安装：存密码、测试登录、写 DeepSeek Harness / Codex 配置、建缓存")
     ap.add_argument("--user", required=True, help="完整的邮箱地址")
     ap.add_argument("--reset-password", action="store_true", help="即使已存过密码也重新输入")
     ap.add_argument("--no-sync", action="store_true", help="跳过建立本地缓存")
+    ap.add_argument("--app", choices=["auto", "dsh", "codex", "both"], default="auto",
+                    help="写哪个软件的配置：dsh = DeepSeek Harness；默认自动判断")
     a = ap.parse_args(argv)
     user = a.user.strip()
     if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", user):
@@ -1008,9 +1056,24 @@ def _setup(argv: list[str]) -> int:
         conn.logout()
     print(f"      共有 {n} 个文件夹")
 
-    print("[3/4] 写入 Codex 配置")
-    cfg = _write_codex_config(user)
-    print(f"      已写入 {cfg}")
+    has_dsh = any(_dsh_home().glob("profiles/*/cordis.patch.yml"))
+    has_codex = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser().exists()
+    app = a.app
+    if app == "auto":  # 电脑上装了哪个就写哪个；都没有时按 DeepSeek Harness 提示
+        app = "both" if has_dsh and has_codex else "codex" if has_codex and not has_dsh else "dsh"
+    print("[3/4] 写入配置")
+    names = []
+    if app in ("dsh", "both"):
+        done = _write_dsh_config(user)
+        if not done:
+            print("失败：没有找到 DeepSeek Harness 的配置（" + str(_dsh_home() / "profiles") + "）。请先打开一次 DeepSeek Harness 并登录，再重新运行")
+            return 1
+        for cfg in done:
+            print(f"      已写入 {cfg}")
+        names.append("DeepSeek Harness")
+    if app in ("codex", "both"):
+        print(f"      已写入 {_write_codex_config(user)}")
+        names.append("Codex")
 
     print("[4/4] 建立本地缓存（最近三个月的收件箱和已发送，最多两分钟）")
     if a.no_sync:
@@ -1024,7 +1087,7 @@ def _setup(argv: list[str]) -> int:
                       + ("，已完成" if st["complete"] else f"，剩余 {left} 项之后搜索时自动继续"))
         except Exception as e:  # 缓存没建完不影响使用，之后搜索时会接着同步
             print(f"      缓存没有建完（{e}），不影响使用，之后搜索时会自动继续")
-    print("安装完成。请完全退出 Codex 再重新打开，然后对它说：用 exmail 列出我的邮箱文件夹。")
+    print(f"安装完成。请完全退出 {' 和 '.join(names)} 再重新打开，然后对它说：用 exmail 列出我的邮箱文件夹。")
     return 0
 
 
